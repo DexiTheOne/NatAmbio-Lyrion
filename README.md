@@ -15,6 +15,8 @@ The player needs to accept lossless FLAC, and the server needs Lyrion's bundled 
 
 For SpotOn with Soloist, select **FLAC** as the streaming format in SpotOn's settings for the target player. Turn on **Enable Routing** for that player and start a new Spotify track.
 
+PlayHLS 2.12 radio using AAC or MP3 can use NatAmbio routing on FLAC-capable players. AAC requires Lyrion’s FAAD binary. Start the station after enabling routing and check the dashboard for active rendering.
+
 ## Controls
 
 The dashboard fills the browser viewport and keeps the PCA field and technical readouts visible. The NAE and XTC sections each have a bypass switch, and the NAE section includes Preamp. Output Trim acts on the processed path and the master Bypass crossfades to delay-aligned dry audio. Window Blocks applies at the next stream because it changes latency.

@@ -13,6 +13,7 @@ use File::Temp qw(tempfile);
 use JSON::XS qw(decode_json);
 use Time::HiRes qw(time);
 use Slim::Control::Request;
+use Slim::Player::CapabilitiesHelper;
 use Slim::Player::Client;
 use Slim::Player::Song;
 use Slim::Player::TranscodingHelper;
@@ -268,7 +269,7 @@ sub installSongHook {
             $$command =~ s/--stream=0/--stream=$stream/;
             $$command =~ s/ \$SEEK\$/$seek/;
         }
-        my @result = $open->(@_);
+        my @result = openWithPlayHLSRouting($open, $client, $stream, @_);
         if ($result[0]) {
             $song->pluginData('natambioalpha.stream', $stream);
             my $base = statePath($client);
@@ -283,6 +284,49 @@ sub installSongHook {
     };
     no warnings 'redefine';
     *Slim::Player::Song::open = $songOpenHook;
+}
+
+sub openWithPlayHLSRouting {
+    my ($open, $client, $stream, @openArgs) = @_;
+    my $song = $openArgs[0];
+    my $track = $song->currentTrack;
+    return $open->(@openArgs) unless $track && ($track->url // '') =~ /\Ahlsplays?:\/\//i;
+    my $source = $track->content_type // '';
+    return $open->(@openArgs) unless $source eq 'aac' || $source eq 'mp3';
+    return $open->(@openArgs)
+        unless grep { $_ eq 'flc' } Slim::Player::CapabilitiesHelper::supportedFormats($client);
+
+    # PlayHLS demuxes the segments and supplies AAC or MP3 on stdin.
+    my $key = "$source-flc-*-" . lc($client->id);
+    my $input = $source eq 'aac'
+        ? '[faad] -q -w -f 1 $FILE$ | [sox] -q --ignore-length -t wav -'
+        : '[sox] -q -t mp3 $FILE$';
+    local $Slim::Player::TranscodingHelper::commandTable{$key} =
+        $input . ' -t au -b 24 - $RESAMPLE$ | '
+        . shellQuote($helper) . ' ' . shellQuote(statePath($client))
+        . " --stream=$stream | [sox] -q -t au - -t flac -C 0 -";
+    local $Slim::Player::TranscodingHelper::capabilities{$key} = {
+        I => 'noArgs', D => 'RESAMPLE=rate %d', E => {},
+    };
+    return $open->(@openArgs) unless Slim::Player::TranscodingHelper::checkBin($key);
+
+    # Try our FLAC route ahead of the player's native format or PCM. Leave
+    # explicit format requests and other songs to Lyrion's normal selection.
+    my $convert = Slim::Player::TranscodingHelper->can('getConvertCommand2');
+    no warnings 'redefine';
+    local *Slim::Player::TranscodingHelper::getConvertCommand2 = sub {
+        my ($candidate, $type, $modes, $need, $want, $format, $rate) = @_;
+        if ($candidate == $song && ($type // '') eq $source && !$format) {
+            my ($route, $error) = $convert->(
+                $candidate, $type, $modes, [@$need], [@$want], 'flc', $rate
+            );
+            if ($route && $route->{profile} eq $key) {
+                return ($route, $error);
+            }
+        }
+        return $convert->(@_);
+    };
+    return $open->(@openArgs);
 }
 
 sub timelineRecord {
