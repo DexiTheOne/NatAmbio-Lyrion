@@ -1,3 +1,5 @@
+NatAmbio Alpha 0.1.18 routes every source that Lyrion can decode, including AirPlay through ShairTunes2 and internet radio. It chooses its route as each stream opens, so SqueezeDSP and other plugins that remove conversion rules no longer switch it off. On players with routing turned on, NatAmbio now replaces SqueezeDSP. DSD and PCM above 192 kHz are resampled for the DSP. The server log names any stream that plays without NatAmbio.
+
 NatAmbio Alpha 0.1.17 routes AAC and MP3 radio from PlayHLS through the DSP on FLAC-capable players. For PlayHLS the plugin prefers FLAC even when the player lists PCM first.
 
 NatAmbio Alpha 0.1.16 corrects the radar cloud's left and right direction, steadies the cloud for diffuse and out-of-phase audio, and fades it for very quiet signals. The default RESPONSE for new player settings is 100 ms.

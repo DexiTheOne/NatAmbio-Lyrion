@@ -571,7 +571,7 @@ int main(int argc, char** argv)
         return 1;
     }
     if (argc == 2 && std::string(argv[1]) == "--version") {
-        std::cout << "NatAmbio Alpha 0.1.17\n";
+        std::cout << "NatAmbio Alpha 0.1.18\n";
         return 0;
     }
     if (argc < 2) {
@@ -584,6 +584,7 @@ int main(int argc, char** argv)
     try {
         std::string stream;
         bool discontinuity = false;
+        bool live = false;
         for (int i = 2; i < argc; ++i) {
             const std::string argument = argv[i];
             if (argument.compare(0, 9, "--stream=") == 0) {
@@ -591,6 +592,8 @@ int main(int argc, char** argv)
                 if (stream.empty() || stream.size() > 18
                     || stream.find_first_not_of("0123456789") != std::string::npos)
                     throw std::runtime_error("invalid stream identifier");
+            } else if (argument == "--live") {
+                live = true;
             } else {
                 discontinuity = true;
             }
@@ -601,7 +604,9 @@ int main(int argc, char** argv)
             TrackLock lock(state + ".lock");
             lock.claim();
         }
-        const Au au = readHeader(std::cin);
+        Au au = readHeader(std::cin);
+        // Streams can end before the length in their header.
+        au.indefinite = au.indefinite || live;
         Renderer renderer(au.rate, state, stream);
         renderer.run(au, discontinuity);
         return 0;

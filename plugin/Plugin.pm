@@ -17,20 +17,27 @@ use Slim::Player::CapabilitiesHelper;
 use Slim::Player::Client;
 use Slim::Player::Song;
 use Slim::Player::TranscodingHelper;
+use Slim::Utils::Log;
 use Slim::Utils::Misc;
 use Slim::Utils::OSDetect;
 use Slim::Utils::Prefs;
 use Slim::Web::Pages;
 
 my $prefs = preferences('plugin.natambioalpha');
+my $log = Slim::Utils::Log->addLogCategory({
+    category => 'plugin.natambioalpha',
+    defaultLevel => 'WARN',
+    description => 'PLUGIN_NATAMBIO_ALPHA',
+});
 my $page = 'plugins/NatAmbioAlpha/index.html';
 my ($root, $helper, $ready, $active);
-my %rules;
 my %epoch;
 my %revision;
 my %streams;
 my %viewers;
 my ($originalSongOpen, $songOpenHook);
+my ($originalConvert, $convertHook);
+our $opening; # Details of the Song::open call in progress.
 my $streamSequence = int(time() * 1000);
 my $viewerSequence = $streamSequence;
 use constant VIEWER_LEASE_SECONDS => 3;
@@ -46,6 +53,33 @@ my %controls = (
     alpha => [1.8, 1, 2.5], slope => [200, 60, 500], algorithm => [1, 0, 1],
     response => [100, 0, 600],
 );
+
+# How to decode each Lyrion content type. "sox" is an input SoX reads itself.
+# "wav" is a decoder that writes WAV to stdout. Modes follow convert.conf: F is
+# a local file, I is stdin (every proxied remote stream), R is a remote URL.
+my $faad = '[faad] -q -w -f 1 $START$ $END$ $FILE$';
+my $wavpack = '[wvunpack] $FILE$ -wq $START$ $END$ -o -';
+my %faadSeek = (T => 'START=-j %s', U => 'END=-e %u');
+my %wavpackSeek = (T => 'START=--skip=%t', U => 'END=--until=%v');
+my %wmaPath = (F => 'PATH=%f', R => 'PATH=%F');
+my %decoders = (
+    (map { $_->[0] => { sox => $_->[1], modes => 'IF' } }
+        [flc => 'flac'], [wav => 'wav'], [aif => 'aiff'], [mp3 => 'mp3'],
+        [ogg => 'ogg'], [ops => 'opus'], [dsf => 'dsf'], [dff => 'dff']),
+    # SpotOn's own type names: Ogg passthrough, and 16-bit PCM at 44.1 kHz.
+    son => { sox => 'ogg', modes => 'I' },
+    soc => { raw => 1, modes => 'I' },
+    sof => { raw => 1, modes => 'I' },
+    pcm => { raw => 1, modes => 'IF' },
+    aac => { wav => '[faad] -q -w -f 1 $FILE$', modes => 'IF' },
+    ogf => { wav => '[flac] --ogg -dcs -- $FILE$', modes => 'IF' },
+    (map { $_ => { wav => $faad, modes => 'F', caps => \%faadSeek } } qw(mp4 mp4x alc alcx)),
+    (map { $_ => { wav => $wavpack, modes => 'F', caps => \%wavpackSeek } } qw(wvp wvpx)),
+    (map { $_ => { wav => '[wmadec] -w $PATH$', modes => 'FR', caps => \%wmaPath } } qw(wma wmal wmap)),
+    ape => { wav => '[mac] $FILE$ - -d', modes => 'F' },
+    mpc => { wav => '[mppdec] --silent --prev --gain 2 - -', modes => 'I' },
+);
+use constant MAX_DSP_RATE => 192000;
 
 sub getDisplayName { 'PLUGIN_NATAMBIO_ALPHA' }
 
@@ -98,7 +132,7 @@ sub initPlugin {
     Slim::Control::Request::subscribe(\&playbackStopped, [['playlist'], ['stop']]);
     Slim::Control::Request::addDispatch(['natambioalpha', 'state', '?'], [1, 1, 0, \&getState]);
     Slim::Control::Request::addDispatch(['natambioalpha', 'set', '_key', '_value'], [1, 0, 0, \&setControl]);
-    installSongHook() if $ready;
+    installRouting() if $ready;
     Slim::Web::Pages->addPageLinks('plugins', { PLUGIN_NATAMBIO_ALPHA => $page });
     Slim::Web::Pages->addPageFunction(qr{^plugins/NatAmbioAlpha/index\.html$}, \&dashboardPage);
 
@@ -131,12 +165,13 @@ sub shutdownPlugin {
         no warnings 'redefine';
         *Slim::Player::Song::open = $originalSongOpen;
     }
+    if ($convertHook && Slim::Player::TranscodingHelper->can('getConvertCommand2') == $convertHook) {
+        no warnings 'redefine';
+        *Slim::Player::TranscodingHelper::getConvertCommand2 = $originalConvert;
+    }
     Slim::Control::Request::unsubscribe(\&clientConnected);
     Slim::Control::Request::unsubscribe(\&playbackStopped);
     Slim::Web::Pages->addPageLinks('plugins', { PLUGIN_NATAMBIO_ALPHA => undef });
-    for my $id (keys %rules) {
-        removeRules($id);
-    }
 }
 
 sub clientConnected { configurePlayer($_[0]->client) }
@@ -196,81 +231,35 @@ sub shellQuote {
     return "'$value'";
 }
 
-sub removeRules {
-    my $id = shift;
-    my $rules = delete($rules{$id}) || {};
-    while (my ($key, $old) = each %$rules) {
-        next unless ($Slim::Player::TranscodingHelper::commandTable{$key} // '') eq $old->[0];
-        if (defined $old->[1]) {
-            $Slim::Player::TranscodingHelper::commandTable{$key} = $old->[1];
-            $Slim::Player::TranscodingHelper::capabilities{$key} = $old->[2];
-        } else {
-            delete $Slim::Player::TranscodingHelper::commandTable{$key};
-            delete $Slim::Player::TranscodingHelper::capabilities{$key};
-        }
-    }
+sub routingEnabled {
+    my $client = shift;
+    return $active && $ready && $client && statePath($client) && settings($client)->{enabled};
 }
 
 sub configurePlayer {
-    my ($client, $settingsWritten) = @_;
-    return unless $client;
-    my $base = statePath($client) or return;
-    my $id = lc($client->id);
-    removeRules($id);
-    return unless $active && $ready && settings($client)->{enabled};
-    return unless $settingsWritten || writeSettings($client, $base);
-
-    # The command arguments are filled in by Lyrion after it chooses this player's profile.
-    # Encode FLAC for FLAC-capable hardware and honor a player's negotiated rate limit.
-    for my $source (qw(flc wav aif mp3 ogg sof)) {
-        my $key = "$source-flc-*-$id";
-        # SpotOn sends raw PCM on stdin and handles seeking in its daemon.
-        my $spotOn = $source eq 'sof';
-        my $input = $spotOn
-            ? '-t raw --encoding signed-integer --bits $SAMPLESIZE$ --endian little -r 44100 -c 2 -'
-            : '$FILE$';
-        my $trim = $spotOn ? '' : ' $START$';
-        my $seek = $spotOn ? ' $SEEK$' : $trim;
-        my $output = $spotOn ? '-t flac -C 0 -b 16 -D -' : '-t flac -C 0 -';
-        my $command = "[sox] -q $input -t au -b 24 -$trim" . ' $RESAMPLE$ | '
-            . shellQuote($helper) . ' ' . shellQuote($base)
-            . "$seek --stream=0 | [sox] -q -t au - $output";
-        my $old = $Slim::Player::TranscodingHelper::commandTable{$key};
-        my $oldCaps = $Slim::Player::TranscodingHelper::capabilities{$key};
-        $rules{$id}{$key} = [$command, $old, $oldCaps];
-        $Slim::Player::TranscodingHelper::commandTable{$key} = $command;
-        $Slim::Player::TranscodingHelper::capabilities{$key} = $spotOn ? {
-            I => 'noArgs', D => 'RESAMPLE=rate %d', E => { NOSTART => 'I' },
-        } : {
-            F => 'noArgs', T => 'START=trim %s', U => 'START=trim %s =%u',
-            D => 'RESAMPLE=rate %d', E => {},
-        };
-    }
+    my $client = shift;
+    writeSettings($client, statePath($client)) if routingEnabled($client);
 }
 
-sub installSongHook {
+sub installRouting {
     $originalSongOpen = Slim::Player::Song->can('open');
+    $originalConvert = Slim::Player::TranscodingHelper->can('getConvertCommand2');
     my $open = $originalSongOpen;
+    my $convert = $originalConvert;
+
     $songOpenHook = sub {
         my $song = $_[0];
-        my $client = $active && $song->master;
-        my $rules = $client && $rules{lc($client->id)};
-        return $open->(@_) unless $rules;
+        my $client = $song->master;
+        return $open->(@_) unless routingEnabled($client);
 
         # Lyrion creates a separate conversion command per song open, including
         # seeks and gapless prefetch. Scope our stream identifier to that call.
         my $stream = ++$streamSequence;
-        local %Slim::Player::TranscodingHelper::commandTable =
-            %Slim::Player::TranscodingHelper::commandTable;
-        my $seek = ($song->seekdata || $song->startOffset) ? ' --seek' : '';
-        for my $key (keys %$rules) {
-            my $command = \$Slim::Player::TranscodingHelper::commandTable{$key};
-            next unless $$command && $$command eq $rules->{$key}[0];
-            $$command =~ s/--stream=0/--stream=$stream/;
-            $$command =~ s/ \$SEEK\$/$seek/;
-        }
-        my @result = openWithPlayHLSRouting($open, $client, $stream, @_);
-        if ($result[0]) {
+        local $opening = {
+            stream => $stream, seek => ($song->seekdata || $song->startOffset) ? 1 : 0,
+        };
+        my @result = $open->(@_);
+        if ($result[0] && $opening->{routed}) {
             $song->pluginData('natambioalpha.stream', $stream);
             my $base = statePath($client);
             my $entries = $streams{$base} ||= [];
@@ -279,54 +268,135 @@ sub installSongHook {
                 my $expired = shift @$entries;
                 unlink "$base.$expired.timeline", "$base.$expired.rendering";
             }
+        } elsif ($result[0]) {
+            $song->pluginData('natambioalpha.stream', undef);
+            my $type = $opening->{type} // 'unknown';
+            $log->warn('Playing without NatAmbio on ' . $client->id
+                . ": no FLAC route for content type $type");
         }
         return wantarray ? @result : $result[-1];
     };
-    no warnings 'redefine';
-    *Slim::Player::Song::open = $songOpenHook;
-}
 
-sub openWithPlayHLSRouting {
-    my ($open, $client, $stream, @openArgs) = @_;
-    my $song = $openArgs[0];
-    my $track = $song->currentTrack;
-    return $open->(@openArgs) unless $track && ($track->url // '') =~ /\Ahlsplays?:\/\//i;
-    my $source = $track->content_type // '';
-    return $open->(@openArgs) unless $source eq 'aac' || $source eq 'mp3';
-    return $open->(@openArgs)
-        unless grep { $_ eq 'flc' } Slim::Player::CapabilitiesHelper::supportedFormats($client);
-
-    # PlayHLS demuxes the segments and supplies AAC or MP3 on stdin.
-    my $key = "$source-flc-*-" . lc($client->id);
-    my $input = $source eq 'aac'
-        ? '[faad] -q -w -f 1 $FILE$ | [sox] -q --ignore-length -t wav -'
-        : '[sox] -q -t mp3 $FILE$';
-    local $Slim::Player::TranscodingHelper::commandTable{$key} =
-        $input . ' -t au -b 24 - $RESAMPLE$ | '
-        . shellQuote($helper) . ' ' . shellQuote(statePath($client))
-        . " --stream=$stream | [sox] -q -t au - -t flac -C 0 -";
-    local $Slim::Player::TranscodingHelper::capabilities{$key} = {
-        I => 'noArgs', D => 'RESAMPLE=rate %d', E => {},
-    };
-    return $open->(@openArgs) unless Slim::Player::TranscodingHelper::checkBin($key);
-
-    # Try our FLAC route ahead of the player's native format or PCM. Leave
-    # explicit format requests and other songs to Lyrion's normal selection.
-    my $convert = Slim::Player::TranscodingHelper->can('getConvertCommand2');
-    no warnings 'redefine';
-    local *Slim::Player::TranscodingHelper::getConvertCommand2 = sub {
-        my ($candidate, $type, $modes, $need, $want, $format, $rate) = @_;
-        if ($candidate == $song && ($type // '') eq $source && !$format) {
-            my ($route, $error) = $convert->(
-                $candidate, $type, $modes, [@$need], [@$want], 'flc', $rate
-            );
-            if ($route && $route->{profile} eq $key) {
-                return ($route, $error);
+    # Every route Lyrion picks, including its seek checks, comes through this
+    # function. Offering our rules here keeps them independent of the shared
+    # conversion table, which other DSP plugins prune, and of the player's
+    # preferred format order.
+    $convertHook = sub {
+        my ($song, $type, undef, undef, undef, $format) = @_;
+        if (ref $song eq 'Slim::Player::Song' && !$format && routingEnabled($song->master)) {
+            my $track = $song->currentTrack;
+            $type ||= Slim::Music::Info::contentType($track);
+            my $route = natAmbioRoute($convert, $song, $type, @_[2 .. 4], $_[6]);
+            if ($opening) {
+                $opening->{type} = $type;
+                $opening->{routed} = $route ? 1 : 0;
+            }
+            return wantarray ? ($route, undef) : $route if $route;
+            # Lyrion can unpack some remote streams, such as AAC in MP4, and asks
+            # again with the inner type once the container type has no route.
+            if ($opening && $track->can('processors')
+                    && $type eq Slim::Music::Info::contentType($track)) {
+                for my $inner (grep { $_ ne $type } keys %{$track->processors || {}}) {
+                    return if natAmbioRoute($convert, $song, $inner, @_[2 .. 4], $_[6]);
+                }
             }
         }
         return $convert->(@_);
     };
-    return $open->(@openArgs);
+    no warnings 'redefine';
+    *Slim::Player::Song::open = $songOpenHook;
+    *Slim::Player::TranscodingHelper::getConvertCommand2 = $convertHook;
+}
+
+sub natAmbioRoute {
+    my ($convert, $song, $type, $modes, $need, $want, $rate) = @_;
+    my $client = $song->master;
+    return unless grep { $_ eq 'flc' } Slim::Player::CapabilitiesHelper::supportedFormats($client);
+
+    my $select = sub {
+        return scalar $convert->($song, $type, $modes, [@{$need || []}], [@{$want || []}], 'flc', $rate);
+    };
+    if (my $decoder = $decoders{$type}) {
+        my $key = "$type-flc-*-" . $client->id;
+        my %caps = (
+            ($decoder->{sox} ? (T => 'START=trim %s', U => 'START=trim %s =%u') : ()),
+            (map { $_ => 'noArgs' } split //, $decoder->{modes}),
+            %{$decoder->{caps} || {}},
+            D => 'RESAMPLE=rate %d', E => { NOSTART => 'I' },
+        );
+        my $route;
+        {
+            local $Slim::Player::TranscodingHelper::commandTable{$key} =
+                decodeCommand($song, $type, 'F');
+            local $Slim::Player::TranscodingHelper::capabilities{$key} = \%caps;
+            $route = $select->();
+        }
+        if ($route && $route->{profile} eq $key) {
+            # Lyrion reads the capabilities again when it fills in the command.
+            $route->{profile} = "natambioalpha-$type";
+            $Slim::Player::TranscodingHelper::capabilities{$route->{profile}} = \%caps;
+            my $mode = $route->{streamMode};
+            $route->{command} = decodeCommand($song, $type, $mode, $route)
+                . helperCommand($song, $type, $mode);
+            return $route;
+        }
+    }
+
+    # Formats that another plugin or Lyrion itself can convert to FLAC.
+    my $route = $select->();
+    return unless $route && $route->{command} ne '-';
+    $route->{command} .= ' | [sox] -q -t flac - -t au -b 24 -c 2 -'
+        . rateLimit($song, $type, $route) . helperCommand($song, $type, 'I');
+    return $route;
+}
+
+# The DSP accepts up to 192 kHz. DSD and higher PCM rates are resampled first.
+sub rateLimit {
+    my ($song, $type, $route) = @_;
+    my $rate = $song->currentTrack->samplerate || 0;
+    if ($route && grep { $_ eq 'D' } @{$route->{usedCapabilities} || []}) {
+        $rate = $route->{samplerateLimit};
+        return ' $RESAMPLE$' if $rate <= MAX_DSP_RATE;
+    } elsif ($rate <= MAX_DSP_RATE && $type !~ /\A(?:dsf|dff|wvpx)\z/) {
+        return '';
+    }
+    return ' rate ' . ($rate % 11025 ? MAX_DSP_RATE : 176400);
+}
+
+sub decodeCommand {
+    my ($song, $type, $mode, $route) = @_;
+    my $decoder = $decoders{$type};
+    my $trim = $decoder->{sox} && $mode eq 'F' ? ' $START$' : '';
+    my $input;
+    if ($decoder->{raw}) {
+        my $track = $song->currentTrack;
+        my $spotOn = $type ne 'pcm';
+        $input = '[sox] -q -t raw --encoding signed-integer --bits $SAMPLESIZE$ --endian '
+            . (!$spotOn && $track->endian ? 'big' : 'little')
+            . ($spotOn ? ' -r 44100 -c 2 -' : ' -r $SAMPLERATE$ -c $CHANNELS$ $FILE$');
+    } elsif ($decoder->{sox}) {
+        # Live WAV and AIFF streams carry placeholder lengths in their headers.
+        # Trust the header when the source is seekable, as trailing chunks may follow.
+        my $handler = $song->currentTrackHandler;
+        my $live = $mode eq 'I' && !($handler && $handler->can('canSeek')
+            && $handler->canSeek($song->master, $song));
+        $input = '[sox] -q ' . ($live ? '--ignore-length ' : '') . "-t $decoder->{sox} " . '$FILE$';
+    } else {
+        $input = "$decoder->{wav} | [sox] -q --ignore-length -t wav -";
+    }
+    return "$input -t au -b 24 -c 2 -$trim" . rateLimit($song, $type, $route);
+}
+
+sub helperCommand {
+    my ($song, $type, $mode) = @_;
+    my $stream = $opening ? $opening->{stream} : 0;
+    my $seek = $mode eq 'F' ? ' $START$'
+        : $song->seekdata || ($opening && $opening->{seek}) ? ' --seek' : '';
+    # A stream can end before the length its header gives, for example after a seek.
+    my $live = $mode eq 'F' ? '' : ' --live';
+    my $output = $type eq 'sof' || $type eq 'soc' ? '-t flac -C 0 -b 16 -D -' : '-t flac -C 0 -';
+    return ' | ' . shellQuote($helper) . ' ' . shellQuote(statePath($song->master))
+        . "$seek$live --stream=$stream | [sox] -q -t au - $output";
 }
 
 sub timelineRecord {
@@ -416,7 +486,7 @@ sub refreshPlayback {
         || ($buffering && ($controller->isStreaming || $controller->isStreamout));
     my $song = $controller->playingSong or return;
     my $stream = $song->pluginData('natambioalpha.stream') or return;
-    # The song hook assigns IDs before we know which conversion path Lyrion used.
+    # Wait until the helper confirms that it is processing this stream.
     return unless -f "$base.$stream.rendering";
     my $duration = $song->duration;
     return unless $duration && $song->canSeek;
@@ -456,7 +526,6 @@ sub setControl {
         return;
     }
     unlink "$base.history", "$base.telemetry" if $historyChanged;
-    configurePlayer($client, 1) if $key eq 'enabled';
     if ($key eq 'enabled' && !$value) {
         delete $viewers{$base};
         unlink "$base.viewing";

@@ -11,11 +11,23 @@ Server-side stereo NAE and XTC processing for Lyrion Music Server 9 on Linux x86
 2. Enable **NatAmbio Alpha**, apply, and restart Lyrion when prompted.
 3. In **Manage Plugins**, click **Settings** on the **NatAmbio Alpha** entry. You can also open **NatAmbio Alpha** from the Lyrion web interface's plugins section. Select a player and turn on **Enable Routing**. Start a new track to apply the routing change.
 
-The player needs to accept lossless FLAC, and the server needs Lyrion's bundled SoX or a compatible SoX on its path. Local FLAC, WAV, AIFF, MP3, and Ogg Vorbis can use the DSP route. Actual decoding support follows the server's SoX build. Keep the target player independent of sync groups for the initial release. For a source that still plays natively, check Lyrion's File Types settings and the player's supported formats. The dashboard shows whether the helper is rendering.
+The player needs to accept lossless FLAC, and the server needs Lyrion's bundled SoX or a compatible SoX on its path. Keep the target player independent of sync groups for the initial release. The dashboard shows whether the helper is rendering.
 
-For SpotOn with Soloist, select **FLAC** as the streaming format in SpotOn's settings for the target player. Turn on **Enable Routing** for that player and start a new Spotify track.
+## Sources
 
-PlayHLS 2.12 radio using AAC or MP3 can use NatAmbio routing on FLAC-capable players. AAC requires Lyrion’s FAAD binary. Start the station after enabling routing and check the dashboard for active rendering.
+With routing on, NatAmbio picks its own route each time a stream opens. This covers local files, internet radio, AirPlay through ShairTunes2, SpotOn, PlayHLS, and other plugins that stream through Lyrion. The player's preferred format order and Lyrion's File Types settings for other conversions don't affect it.
+
+- **FLAC, WAV, AIFF, MP3, Ogg Vorbis, Opus, DSF, DFF, raw PCM:** decoded by SoX. Support follows the server's SoX build.
+- **AAC, Ogg FLAC:** decoded by Lyrion's FAAD and FLAC binaries.
+- **MP4/M4A, ALAC, WavPack, Monkey's Audio:** local files only, because their decoders need a seekable file.
+- **Musepack, WMA:** need `mppdec` or `wmadec` on the server, which Lyrion does not always include.
+- **Other types:** NatAmbio uses any FLAC conversion that Lyrion or a plugin provides.
+
+DSD and PCM above 192 kHz are resampled to 176.4 or 192 kHz. Multichannel audio is mixed to stereo. NatAmbio always sends FLAC, so a player's bitrate limit has no effect while routing is on. Audio that never passes through Lyrion, such as a player's own AirPlay receiver or line input, can't be processed. When a stream has no usable route it plays without NatAmbio, and the server log names the player and content type.
+
+NatAmbio replaces SqueezeDSP on players that have routing turned on. SqueezeDSP continues to work on the other players.
+
+For SpotOn with Soloist, select **FLAC** as the streaming format in SpotOn's settings for the target player.
 
 ## Controls
 
@@ -39,8 +51,11 @@ On Linux, NatAmbio uses a private directory under `/dev/shm` for transient files
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
+perl tests/routing.pl /path/to/slimserver build/natambio-alpha
 python3 tools/package.py build/natambio-alpha https://example.org/releases/download/v0.1.15
 ```
+
+The routing test runs Lyrion's own conversion code from a [slimserver](https://github.com/LMS-Community/slimserver) checkout.
 
 The package script writes a versioned ZIP and Lyrion repository XML with its SHA-1 checksum. Tagging a commit with the version in `plugin/install.xml` builds and publishes both release assets on GitHub.
 

@@ -22,6 +22,14 @@ jobs:
         run: |
           ctest --test-dir build --output-on-failure
           node tests/radar.cjs
+      - name: Test routing with Lyrion's conversion code
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sox libsox-fmt-all flac
+          git clone --depth 1 --branch public/9.2 --filter=blob:none --sparse \
+            https://github.com/LMS-Community/slimserver.git "$RUNNER_TEMP/slimserver"
+          git -C "$RUNNER_TEMP/slimserver" sparse-checkout set Slim/Player
+          perl tests/routing.pl "$RUNNER_TEMP/slimserver" build/natambio-alpha
       - name: Package
         env:
           REPOSITORY: ${{ github.repository }}
