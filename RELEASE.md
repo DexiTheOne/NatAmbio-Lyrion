@@ -1,3 +1,5 @@
+NatAmbio Alpha 0.1.19 can report what it writes to disk. The `natambioalpha io ?` query returns the disk, CPU, and memory counters for a player's pipeline and for the Lyrion server process. Setting the plugin's log category to INFO records a summary each minute during playback. Logging is off by default.
+
 NatAmbio Alpha 0.1.18 routes every source that Lyrion can decode, including AirPlay through ShairTunes2 and internet radio. It chooses its route as each stream opens, so SqueezeDSP and other plugins that remove conversion rules no longer switch it off. On players with routing turned on, NatAmbio now replaces SqueezeDSP. DSD and PCM above 192 kHz are resampled for the DSP. The server log names any stream that plays without NatAmbio.
 
 NatAmbio Alpha 0.1.17 routes AAC and MP3 radio from PlayHLS through the DSP on FLAC-capable players. For PlayHLS the plugin prefers FLAC even when the player lists PCM first.

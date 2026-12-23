@@ -11,6 +11,7 @@ use File::Path qw(make_path);
 use File::Spec::Functions qw(catdir catfile);
 use File::Temp qw(tempfile);
 use JSON::XS qw(decode_json);
+use POSIX ();
 use Time::HiRes qw(time);
 use Slim::Control::Request;
 use Slim::Player::CapabilitiesHelper;
@@ -21,6 +22,7 @@ use Slim::Utils::Log;
 use Slim::Utils::Misc;
 use Slim::Utils::OSDetect;
 use Slim::Utils::Prefs;
+use Slim::Utils::Timers;
 use Slim::Web::Pages;
 
 my $prefs = preferences('plugin.natambioalpha');
@@ -30,7 +32,7 @@ my $log = Slim::Utils::Log->addLogCategory({
     description => 'PLUGIN_NATAMBIO_ALPHA',
 });
 my $page = 'plugins/NatAmbioAlpha/index.html';
-my ($root, $helper, $ready, $active);
+my ($root, $helper, $ready, $active, $inMemory);
 my %epoch;
 my %revision;
 my %streams;
@@ -41,6 +43,9 @@ our $opening; # Details of the Song::open call in progress.
 my $streamSequence = int(time() * 1000);
 my $viewerSequence = $streamSequence;
 use constant VIEWER_LEASE_SECONDS => 3;
+use constant IO_LOG_SECONDS => 60;
+our $proc = '/proc';
+my %ioSamples;
 my %liveAudioControl = map { $_ => 1 } qw(
     bypass nae_bypass xtc_bypass front ambience preamp trim azimuth itd ild alpha slope algorithm
 );
@@ -115,6 +120,7 @@ sub initPlugin {
 
     my $cache = Slim::Utils::OSDetect::dirsFor('cache');
     $root = $ready && runtimeDirectory($cache);
+    $inMemory = $root ? 1 : 0;
     unless ($root) {
         $root = catdir($cache, 'NatAmbioAlpha');
         warn "NatAmbio Alpha: writable tmpfs unavailable, using $root for runtime files\n" if $ready;
@@ -131,8 +137,10 @@ sub initPlugin {
     Slim::Control::Request::subscribe(\&clientConnected, [['client'], ['new', 'reconnect']]);
     Slim::Control::Request::subscribe(\&playbackStopped, [['playlist'], ['stop']]);
     Slim::Control::Request::addDispatch(['natambioalpha', 'state', '?'], [1, 1, 0, \&getState]);
+    Slim::Control::Request::addDispatch(['natambioalpha', 'io', '?'], [1, 1, 0, \&getIo]);
     Slim::Control::Request::addDispatch(['natambioalpha', 'set', '_key', '_value'], [1, 0, 0, \&setControl]);
     installRouting() if $ready;
+    Slim::Utils::Timers::setTimer(undef, time() + IO_LOG_SECONDS, \&logIo) if $ready;
     Slim::Web::Pages->addPageLinks('plugins', { PLUGIN_NATAMBIO_ALPHA => $page });
     Slim::Web::Pages->addPageFunction(qr{^plugins/NatAmbioAlpha/index\.html$}, \&dashboardPage);
 
@@ -159,6 +167,8 @@ sub dashboardPage {
 
 sub shutdownPlugin {
     $active = 0;
+    Slim::Utils::Timers::killTimers(undef, \&logIo);
+    %ioSamples = ();
     unlink "$_.viewing" for keys %viewers;
     %viewers = ();
     if ($songOpenHook && Slim::Player::Song->can('open') == $songOpenHook) {
@@ -475,6 +485,123 @@ sub getState {
         $request->addResult('telemetry', $telemetry) if $telemetry;
     }
     $request->setStatusDone();
+}
+
+# Linux counts the bytes each process causes to be sent to storage. Writes to
+# tmpfs and pipes are not included, so this is the real load on the disk.
+sub processStats {
+    my ($pid) = @_;
+    open my $stat, '<', "$proc/$pid/stat" or return;
+    my ($name, $rest) = (<$stat> // '') =~ /\((.*)\)\s+(.*)/s or return;
+    my @field = split ' ', $rest;
+    return unless @field > 21;
+    my %process = (
+        pid => $pid + 0, name => $name, parent => $field[1] + 0,
+        cpuSeconds => ($field[11] + $field[12]) / (POSIX::sysconf(POSIX::_SC_CLK_TCK()) || 100),
+        memoryBytes => $field[21] * (POSIX::sysconf(POSIX::_SC_PAGESIZE()) || 4096),
+    );
+    if (open my $io, '<', "$proc/$pid/io") {
+        while (<$io>) {
+            $process{diskRead} = $1 + 0 if /\Aread_bytes:\s*(\d+)/;
+            $process{diskWritten} = $1 + 0 if /\Awrite_bytes:\s*(\d+)/;
+        }
+    }
+    return \%process;
+}
+
+# The player's helpers, with the decoders and encoders that share their pipelines.
+sub pipelineStats {
+    my ($base) = @_;
+    opendir my $dir, $proc or return [];
+    my @pids = grep { /\A\d+\z/ } readdir $dir;
+    closedir $dir;
+    my %pipelines;
+    my %processes;
+    for my $pid (@pids) {
+        open my $fh, '<', "$proc/$pid/cmdline" or next;
+        my $line = do { local $/; <$fh> } // '';
+        my ($command, $state) = split /\0/, $line;
+        next unless defined $state && $command eq $helper && $state eq $base;
+        my $process = processStats($pid) or next;
+        $processes{$pid} = $process;
+        $pipelines{$process->{parent}} = 1 if $process->{parent} != $$;
+    }
+    if (%pipelines) {
+        for my $pid (@pids) {
+            my $process = $processes{$pid} || processStats($pid) or next;
+            $processes{$pid} = $process if $pipelines{$pid} || $pipelines{$process->{parent}};
+        }
+    }
+    return [map { $processes{$_} } sort { $a <=> $b } keys %processes];
+}
+
+sub ioStats {
+    my ($base) = @_;
+    my ($files, $bytes) = (0, 0);
+    for my $file (glob "\Q$base\E.*") {
+        my @stat = stat $file or next;
+        ++$files;
+        $bytes += ($stat[12] || 0) * 512;
+    }
+    return {
+        runtimeDirectory => $root, runtimeInMemory => $inMemory,
+        runtimeFiles => $files, runtimeBytes => $bytes,
+        pipeline => pipelineStats($base), server => processStats($$),
+    };
+}
+
+sub getIo {
+    my $request = shift;
+    my $base = $active && $ready && statePath($request->client);
+    unless ($base) { $request->setStatusBadParams(); return; }
+    my $stats = ioStats($base);
+    $request->addResult($_, $stats->{$_}) for grep { defined $stats->{$_} } sort keys %$stats;
+    $request->setStatusDone();
+}
+
+# Change since the last sample. A process that started since then counts in full.
+sub ioChange {
+    my ($previous, $field, @processes) = @_;
+    my $total;
+    for my $process (@processes) {
+        next unless defined $process->{$field};
+        my $before = $previous->{$process->{pid}};
+        $total += $process->{$field} - ($before ? $before->{$field} // 0 : 0);
+    }
+    return $total;
+}
+
+# Set the plugin.natambioalpha log category to INFO to record this.
+sub logIo {
+    return unless $active;
+    Slim::Utils::Timers::setTimer(undef, time() + IO_LOG_SECONDS, \&logIo);
+    unless ($log->is_info) { %ioSamples = (); return; }
+    for my $client (Slim::Player::Client::clients()) {
+        next unless routingEnabled($client);
+        my $base = statePath($client);
+        my $stats = ioStats($base);
+        my @pipeline = @{$stats->{pipeline}};
+        unless (@pipeline) { delete $ioSamples{$base}; next; }
+        my $server = $stats->{server};
+        my $now = time();
+        my $sample = $ioSamples{$base};
+        $ioSamples{$base} = {
+            time => $now, processes => { map { $_->{pid} => $_ } @pipeline, $server || () },
+        };
+        next unless $sample; # The first sample only sets the starting point.
+        my $seconds = $now - $sample->{time};
+        next unless $seconds > 0;
+        my $kb = sub { defined $_[0] ? sprintf('%.1f KB', $_[0] / 1024) : 'unknown' };
+        $log->info(sprintf
+            '%s last %.0f s: NatAmbio pipeline wrote %s to disk and used %.1f%% CPU; '
+            . 'the Lyrion server process wrote %s to disk; %d runtime files use %s in %s',
+            $client->id, $seconds,
+            $kb->(ioChange($sample->{processes}, 'diskWritten', @pipeline)),
+            100 * (ioChange($sample->{processes}, 'cpuSeconds', @pipeline) || 0) / $seconds,
+            $kb->(ioChange($sample->{processes}, 'diskWritten', $server || ())),
+            $stats->{runtimeFiles}, $kb->($stats->{runtimeBytes}),
+            $inMemory ? 'memory' : "$root on disk");
+    }
 }
 
 sub refreshPlayback {

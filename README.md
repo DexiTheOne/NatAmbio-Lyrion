@@ -45,6 +45,19 @@ Meter collection runs while at least one visible dashboard is polling the player
 
 On Linux, NatAmbio uses a private directory under `/dev/shm` for transient files when the helper verifies that the directory is writable tmpfs. This includes meter timelines, viewer leases, DSP history, and the helper's working copy of its settings. Lyrion continues to store saved preferences in its regular preferences directory. If tmpfs is unavailable at startup, NatAmbio logs the fallback and uses `NatAmbioAlpha` under Lyrion's cache directory.
 
+## Disk writes
+
+To see what a player's pipeline is doing, send Lyrion this JSON-RPC query while it plays:
+
+```sh
+curl -s http://SERVER:9000/jsonrpc.js -d '{"id":1,"method":"slim.request","params":["PLAYER_MAC",["natambioalpha","io","?"]]}'
+```
+
+- `pipeline` lists each process in the player's DSP pipelines, and `server` is the Lyrion server process. `diskWritten` and `diskRead` are the bytes Linux sent to or fetched from storage since that process started. Memory-backed files and pipes are not counted.
+- `runtimeInMemory` is 1 when NatAmbio's working files are in tmpfs. `runtimeBytes` is the space they take up.
+
+For a running record, set **plugin.natambioalpha** to **Info** under **Settings → Advanced → Logging**. Lyrion then logs one summary line a minute for each playing NatAmbio player. The default level is Warn, which logs none of this.
+
 ## Build and package
 
 ```sh

@@ -16,7 +16,7 @@ die "Usage: $0 LMS_ROOT HELPER [BIN_DIR [MEDIA_DIR]]\n" unless $helper && -x $he
 my $root = dirname(dirname(abs_path(__FILE__)));
 my $tmp = tempdir(CLEANUP => 1);
 my $mac = '80:0a:80:00:00:01';
-our (%clientPrefs, %serverPrefs, @formats, $maxRate, @warnings);
+our (%clientPrefs, %serverPrefs, @formats, $maxRate, @warnings, @infos, $logInfo, %dispatch, @timers);
 @formats = qw(pcm wav aif flc mp3 ogg aac);
 %clientPrefs = (enabled => 1);
 %serverPrefs = (disabledformats => [], prioritizeNative => 1);
@@ -29,15 +29,18 @@ BEGIN {
         Slim/Plugin/Base Slim/Control/Request Slim/Player/CapabilitiesHelper Slim/Player/Client
         Slim/Player/Song Slim/Player/Sync Slim/Music/Info Slim/Utils/Log Slim/Utils/Misc
         Slim/Utils/OSDetect Slim/Utils/Prefs Slim/Utils/DateTime Slim/Web/Pages JSON/XS
-        Slim/Utils/Unicode
+        Slim/Utils/Unicode Slim/Utils/Timers
     );
     package Slim::Plugin::Base; sub initPlugin {}
-    package Slim::Control::Request; sub subscribe {} sub unsubscribe {} sub addDispatch {}
+    package Slim::Control::Request; sub subscribe {} sub unsubscribe {} sub addDispatch { $main::dispatch{"@{$_[0]}"} = $_[1][3] }
+    package TestRequest; sub client { bless {}, 'TestClient' } sub addResult { $_[0]{$_[1]} = $_[2] }
+    sub setStatusDone { $_[0]{status} = 'done' } sub setStatusBadParams { $_[0]{status} = 'bad' }
+    package Slim::Utils::Timers; sub setTimer { push @main::timers, $_[2] } sub killTimers { @main::timers = () }
     package Slim::Web::Pages; sub addPageLinks {} sub addPageFunction {}
     package JSON::XS; sub import { *{caller() . '::decode_json'} = sub { {} } }
     package Slim::Utils::Log; sub import { *{caller() . '::logger'} = sub { bless {} } }
     sub addLogCategory { bless {} } sub warn { push @main::warnings, $_[1] }
-    sub is_info { 0 } sub is_debug { 0 } sub info {} sub debug {} sub error { die $_[1] }
+    sub is_info { $main::logInfo } sub is_debug { 0 } sub info { push @main::infos, $_[1] } sub debug {} sub error { die $_[1] }
     package Slim::Utils::Misc; sub findbin {
         for my $dir (grep { defined } $bin, split /:/, $ENV{PATH}) {
             return "$dir/$_[0]" if -x "$dir/$_[0]";
@@ -186,6 +189,66 @@ $s = song('wav');
 ok($s->open && $s->{command} =~ /SqueezeDSP/, 'routing switched off');
 $clientPrefs{enabled} = 1;
 
+# Disk accounting, against a made-up /proc with one pipeline and one unrelated process.
+{
+    my $proc = "$tmp/proc";
+    my $process = sub {
+        my ($pid, $parent, $name, $ticks, $written, @command) = @_;
+        make_path("$proc/$pid");
+        my %file = (stat => "$pid ($name) S $parent " . join(' ', (0) x 9, $ticks, 0, (0) x 8, 10, 0) . "\n",
+            io => "rchar: 9\nwchar: 9\nread_bytes: 5\nwrite_bytes: $written\ncancelled_write_bytes: 0\n",
+            cmdline => join("\0", @command, ''));
+        for (keys %file) { open my $fh, '>', "$proc/$pid/$_" or die $!; print $fh $file{$_}; close $fh }
+    };
+    my $probe = song('wav');
+    my ($exe, $base) = $probe->open && $probe->{command} =~ /'([^']+natambio-alpha)' '([^']+)'/ or die 'not routed';
+    my $fill = sub {
+        my ($helperWrites, $serverWrites, $ticks) = @_;
+        $process->($$, 1, 'perl', 0, $serverWrites, 'slimserver.pl');
+        $process->(900001, $$, 'sh', 0, 0, 'sh', '-c', "sox | '$exe' '$base' | sox");
+        $process->(900002, 900001, 'sox', 0, 0, 'sox', '-q');
+        $process->(900003, 900001, 'natambio-alpha', $ticks, $helperWrites, $exe, $base, '--live');
+        $process->(900004, 1, 'other (x) y', 0, 777, 'other', $base);
+    };
+    no warnings 'once';
+    local $Plugins::NatAmbioAlpha::Plugin::proc = $proc;
+    $fill->(4096, 1000, 0);
+    my $request = bless {}, 'TestRequest';
+    $dispatch{'natambioalpha io ?'}->($request);
+    ok($request->{status} eq 'done', 'io query completes');
+    ok("@{[map { $_->{pid} } @{$request->{pipeline}}]}" eq '900001 900002 900003', 'io query finds the pipeline only');
+    ok($request->{pipeline}[2]{diskWritten} == 4096 && $request->{server}{diskWritten} == 1000, 'io query reads disk writes');
+    my $tick = \&Plugins::NatAmbioAlpha::Plugin::logIo;
+    $tick->();
+    ok(!@infos, 'nothing is logged at the default level');
+    $logInfo = 1;
+    $tick->();
+    ok(!@infos, 'the first sample is a starting point');
+    $fill->(4096 + 2048, 1000 + 10240, 50);
+    select undef, undef, undef, .05;
+    $tick->();
+    ok(@infos == 1 && $infos[0] =~ /pipeline wrote 2\.0 KB .*server process wrote 10\.0 KB/, "io log: @infos");
+    $logInfo = 0;
+    ok(@timers > 1, 'the log timer repeats');
+}
+
+# On Linux, check a real pipeline: runtime files in tmpfs must cause no disk writes.
+if (-r "/proc/$$/io") {
+    my $probe = song('wav');
+    my ($exe, $base) = $probe->open && $probe->{command} =~ /'([^']+natambio-alpha)' '([^']+)'/ or die 'not routed';
+    my $pid = open my $in, '|-', "'$exe' '$base' --live --stream=1 >/dev/null" or die $!;
+    binmode $in;
+    { my $old = select $in; $| = 1; select $old }
+    print {$in} pack('N6', 0x2e736e64, 24, 0xffffffff, 3, 44100, 2), "\1\2\3\4" x 441000;
+    sleep 1;
+    my $request = bless {}, 'TestRequest';
+    $dispatch{'natambioalpha io ?'}->($request);
+    my ($process) = grep { $_->{name} eq 'natambio-alpha' } @{$request->{pipeline}};
+    ok($process && defined $process->{diskWritten} && $process->{cpuSeconds} > 0, 'real helper is measured');
+    ok($process && !$process->{diskWritten}, 'helper writes nothing to disk') if $request->{runtimeInMemory};
+    close $in;
+}
+
 # Run the pipelines. Bypass is bit-exact, so lossless formats must round trip.
 my $sox = Slim::Utils::Misc::findbin('sox');
 if (-x $sox) {
@@ -241,6 +304,7 @@ if (-x $sox) {
     print "SoX is unavailable: pipelines were not run\n";
 }
 Plugins::NatAmbioAlpha::Plugin->shutdownPlugin;
+ok(!@timers, 'the log timer is stopped');
 ok(\&{"Slim::Player::$_"} == $originals{$_}, "$_ is restored") for keys %originals;
 print "$checks checks, $failed failed\n";
 exit($failed ? 1 : 0);
